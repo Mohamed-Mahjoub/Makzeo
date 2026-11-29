@@ -533,7 +533,7 @@ stages:
 
     - job: FrontendQuality
       displayName: 'SonarQube - Frontend'
-      timeoutInMinutes: 20
+      timeoutInMinutes: 30
 
       steps:
         - checkout: self
@@ -560,6 +560,7 @@ stages:
               "$(sonarScannerImage)" \
               -Dsonar.projectKey=makzeo-frontend \
               -Dsonar.working.directory=/usr/src/.scannerwork \
+              -Dsonar.javascript.node.maxspace=1024 \
               -Dsonar.projectName="Makzeo Frontend" \
               -Dsonar.projectVersion="$(Build.BuildNumber)" \
               -Dsonar.sources=src \
@@ -569,6 +570,7 @@ stages:
               -Dsonar.qualitygate.timeout=300
           displayName: 'Analyse SonarQube Frontend + Quality Gate'
           continueOnError: true
+          timeoutInMinutes: 15
           env:
             SONAR_TOKEN: $(SONAR_TOKEN)
             SONAR_HOST_URL: $(SONAR_HOST_URL)
