@@ -1,0 +1,4 @@
+# Faux positifs vérifiés : secret fictif de test, identifiant par défaut de SonarQube
+fac13f63fb23fd3bbc8dc5496c96ff66df63b50f:backend/procurement-service/src/test/java/ma/pfe/stock/procurement/ProcurementIntegrationTest.java:generic-api-key:37
+72a25adb2356c8df695e4652a9903f4873c4d7b1:infra/devops-vm/configure-sonarqube.sh:curl-auth-user:16
+72a25adb2356c8df695e4652a9903f4873c4d7b1:infra/devops-vm/configure-sonarqube.sh:curl-auth-user:23
