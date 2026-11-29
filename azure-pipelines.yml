@@ -636,7 +636,6 @@ stages:
               --severity HIGH,CRITICAL \
               --exit-code 0 \
               --format table \
-              --no-progress \
               /src/deploy/k8s
           displayName: 'Trivy - configuration Kubernetes (rapport)'
           continueOnError: true
