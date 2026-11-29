@@ -1,373 +1,1292 @@
+
 # =============================================================================
-# Makzeo - pipeline CI/CD Azure DevOps
+# Makzeo - pipeline CI/CD Azure DevOps complet en 9 stages
 #
-#   1. Build         compilation, tests unitaires, couverture JaCoCo, analyse SonarQube
-#                    (Quality Gate bloquante), publication des artefacts Maven dans Nexus,
-#                    compilation Angular, analyse des dépendances (Trivy), contrôle des manifestes
-#   2. Images        7 images Docker construites à partir des artefacts testés,
-#                    analyse de vulnérabilités (Trivy), publication dans le registre Nexus
-#   3. Deploy        déploiement Kubernetes (cluster kubeadm VMware) après approbation
-#   4. Smoke         test de bout en bout à travers l'Ingress
-#   5. Monitoring    vérification de la collecte Prometheus et des alertes
+#   1. Validate       contrôle des secrets, Dockerfiles et manifestes Kubernetes
+#   2. Build          compilation Maven, tests unitaires, couverture JaCoCo,
+#                     publication des artefacts Maven dans Nexus sur main,
+#                     compilation Angular et publication des artefacts
+#   3. Quality        analyse SonarQube Backend + Frontend,
+#                     Quality Gate bloquante
+#   4. Security       analyse des dépendances Maven et npm avec Trivy
+#   5. Images         construction des 7 images Docker depuis les artefacts
+#                     testés, analyse Trivy, génération SBOM et push Nexus
+#   6. Deploy         déploiement Kubernetes (cluster kubeadm VMware)
+#                     après approbation, sauvegarde des images précédentes
+#   7. Smoke          tests de bout en bout à travers l'Ingress
+#   8. Monitoring     vérification de la collecte Prometheus et des alertes
+#   9. Rollback       restauration des images précédentes en cas d'échec
 #
-# Les stages 2 à 5 ne s'exécutent que pour la branche main. Une pull request s'arrête au stage 1.
+#   PR : stages 1 à 4
+#   main : stages 1 à 9
+#
 # Prérequis (voir docs/06-pipeline-azure-devops.md) :
-#   pool d'agents      Makzeo-OnPrem         agent auto-hébergé sur le master (outils DevOps)
-#   groupe de variables makzeo-secrets       JWT_SECRET, POSTGRES_PASSWORD, ADMIN_PASSWORD,
-#                                            NEXUS_CI_PASSWORD, SONAR_TOKEN (secrets)
-#                                            facultatifs : AI_API_KEY, SERPER_API_KEY, TAVILY_API_KEY, SMTP_USERNAME, SMTP_PASSWORD
-#   fichier sécurisé   makzeo-kubeconfig     kubeconfig du compte de service ci-deployer
-#   environnement      makzeo-onprem         approbation avant déploiement
+#   pool d'agents       Makzeo-OnPrem
+#   groupe de variables makzeo-secrets
+#                       JWT_SECRET, POSTGRES_PASSWORD, ADMIN_PASSWORD,
+#                       NEXUS_CI_PASSWORD, SONAR_TOKEN
+#                       facultatifs : AI_API_KEY, SERPER_API_KEY,
+#                       TAVILY_API_KEY, SMTP_USERNAME, SMTP_PASSWORD
+#   fichier sécurisé    makzeo-kubeconfig
+#   environnement      makzeo-onprem
+#   Nexus               192.168.80.10:8081 / registre :8083
+#   SonarQube           192.168.80.10:9000
+#   Kubernetes          namespace stock-management
 # =============================================================================
 
 name: $(Date:yyyyMMdd)$(Rev:.r)
 
 trigger:
   branches:
-    include: [main]
+    include:
+      - main
   paths:
-    exclude: ['docs/**', '**/*.md']
+    exclude:
+      - 'docs/**'
+      - '**/*.md'
 
+# Pour Azure Repos Git, configurer également une Branch Policy
+# (Build validation) sur main : le bloc pr: ne remplace pas cette policy.
 pr:
   branches:
-    include: [main]
+    include:
+      - main
 
 pool:
   name: Makzeo-OnPrem
 
 variables:
   - group: makzeo-secrets
-  # --- Adresses du laboratoire (voir infra/cluster.env) ----------------------
+
   - name: NEXUS_URL
-    value: http://192.168.80.10:8081
+    value: 'http://192.168.80.10:8081'
+
   - name: NEXUS_REGISTRY
-    value: 192.168.80.10:8083
+    value: '192.168.80.10:8083'
+
   - name: NEXUS_CI_USER
-    value: ci-deployer
+    value: 'ci-deployer'
+
   - name: SONAR_HOST_URL
-    value: http://192.168.80.10:9000
+    value: 'http://192.168.80.10:9000'
+
   - name: APP_URL
-    value: http://makzeo.192.168.80.11.nip.io
-  # --- Paramètres du pipeline -------------------------------------------------
+    value: 'http://makzeo.192.168.80.11.nip.io'
+
+  - name: namespace
+    value: 'stock-management'
+
   - name: imageTag
     value: $(Build.BuildNumber)
+
   - name: artifactsDir
     value: $(Pipeline.Workspace)/makzeo-artifacts
-  - name: isMain
-    value: $[eq(variables['Build.SourceBranch'], 'refs/heads/main')]
-  - name: trivyImage
-    value: aquasec/trivy:0.58.1
-  - name: sonarMavenPlugin
-    value: org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751
+
+  - name: MAVEN_SETTINGS
+    value: $(Agent.TempDirectory)/settings.xml
+
   - name: services
-    value: auth-service product-service supplier-service stock-service reporting-service procurement-service
+    value: 'auth-service product-service supplier-service stock-service reporting-service procurement-service'
+
+  - name: trivyImage
+    value: 'aquasec/trivy:0.58.1'
+
+  - name: gitleaksImage
+    value: 'ghcr.io/gitleaks/gitleaks:v8.21.2'
+
+  - name: hadolintImage
+    value: 'hadolint/hadolint:v2.12.0'
+
+  - name: kubeconformImage
+    value: 'ghcr.io/yannh/kubeconform:v0.6.7'
+
+  - name: sonarScannerImage
+    value: 'sonarsource/sonar-scanner-cli:11.1'
+
+  - name: sonarMavenPlugin
+    value: 'org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751'
+
+
+# =============================================================================
+# STAGE 1 : VALIDATE
+# Contrôles rapides avant compilation
+# =============================================================================
 
 stages:
-  # ===========================================================================
-  - stage: Build
-    displayName: Build, tests et qualité
-    jobs:
-      # -----------------------------------------------------------------------
-      - job: Backend
-        displayName: Backend - tests, couverture, SonarQube, Nexus
-        timeoutInMinutes: 45
-        steps:
-          - checkout: self
-            clean: true
-            fetchDepth: 0
 
-          - script: |
-              set -euo pipefail
-              rm -rf "$(artifactsDir)" && mkdir -p "$(artifactsDir)"
-              java -version
-              mvn -version
-            displayName: Préparation de l'espace de travail
+- stage: Validate
+  displayName: '1. Validate - contrôles préliminaires'
 
-          - script: |
-              set -euo pipefail
-              GOAL=verify
-              # Sur main, les artefacts testés sont aussi publiés dans Nexus (maven-snapshots)
-              if [ "$(isMain)" = "True" ]; then GOAL=deploy; fi
-              mvn -B -ntp -s ci/maven-settings.xml -f backend/pom.xml -Pcoverage \
-                  clean "${GOAL}" -Dnexus.url="${NEXUS_URL}"
-            displayName: Compilation, tests et couverture (mvn verify / deploy)
-            env:
-              NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+  jobs:
+    - job: Checks
+      displayName: 'Secrets, Dockerfiles et manifestes'
+      timeoutInMinutes: 10
 
-          - task: PublishTestResults@2
-            displayName: Publication des résultats de tests
-            condition: succeededOrFailed()
-            inputs:
-              testResultsFormat: JUnit
-              testResultsFiles: 'backend/**/target/surefire-reports/TEST-*.xml'
-              testRunTitle: Backend - tests JUnit
-              failTaskOnFailedTests: true
+      steps:
+        - checkout: self
+          clean: true
+          fetchDepth: 0
 
-          - task: PublishCodeCoverageResults@2
-            displayName: Publication de la couverture de code
-            inputs:
-              summaryFileLocation: 'backend/**/target/site/jacoco/jacoco.xml'
+        # Détection de secrets dans le dépôt et son historique Git
+        - script: |
+            set -euo pipefail
 
-          - script: |
-              set -euo pipefail
-              mvn -B -ntp -s ci/maven-settings.xml -f backend/pom.xml "$(sonarMavenPlugin):sonar" \
-                  -Dsonar.host.url="${SONAR_HOST_URL}" \
-                  -Dsonar.token="${SONAR_TOKEN}" \
-                  -Dsonar.projectKey=makzeo-backend \
-                  -Dsonar.projectName="Makzeo - Backend" \
-                  -Dsonar.projectVersion="$(imageTag)" \
-                  -Dsonar.qualitygate.wait=true \
-                  -Dsonar.qualitygate.timeout=300
-            displayName: Analyse SonarQube et Quality Gate (backend)
-            env:
-              NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
-              SONAR_TOKEN: $(SONAR_TOKEN)
+            docker run --rm \
+              --user "$(id -u):$(id -g)" \
+              -v "$(Build.SourcesDirectory):/repo:ro" \
+              "$(gitleaksImage)" \
+              detect \
+              --source /repo \
+              --no-banner \
+              --redact \
+              --exit-code 1
+          displayName: 'Gitleaks - détection des secrets'
 
-          - script: |
-              set -euo pipefail
-              for svc in $(services); do
-                mkdir -p "$(artifactsDir)/${svc}"
-                cp "backend/${svc}/target/${svc}.jar" "$(artifactsDir)/${svc}/app.jar"
-              done
-              ls -la "$(artifactsDir)"/*
-            displayName: Mise de côté des JAR testés pour les images
+        # Analyse des Dockerfiles
+        - script: |
+            set -euo pipefail
 
-      # -----------------------------------------------------------------------
-      - job: Frontend
-        displayName: Frontend - compilation, SonarQube, dépendances
-        dependsOn: Backend
-        timeoutInMinutes: 30
-        steps:
-          - checkout: self
-            clean: true
+            for f in backend/Dockerfile.runtime frontend/Dockerfile.runtime; do
+              echo "Analyse : $f"
 
-          - script: |
-              set -euo pipefail
-              # Registre npm : proxy Nexus (cache de registry.npmjs.org), authentification du compte CI
-              NPMRC="$(Agent.TempDirectory)/.npmrc"
-              AUTH="$(printf '%s:%s' "${NEXUS_CI_USER}" "${NEXUS_CI_PASSWORD}" | base64 -w0)"
-              {
-                echo "registry=${NEXUS_URL}/repository/npm-proxy/"
-                echo "//${NEXUS_URL#http://}/repository/npm-proxy/:_auth=${AUTH}"
-                echo "always-auth=true"
-              } > "${NPMRC}"
-              export NPM_CONFIG_USERCONFIG="${NPMRC}"
-              node --version
-              npm ci --no-audit --no-fund
-              npx ng build --configuration production
-              rm -f "${NPMRC}"
-            workingDirectory: frontend
-            displayName: Installation (npm ci via Nexus) et compilation Angular
-            env:
-              NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+              if [ ! -f "$f" ]; then
+                echo "ERREUR : fichier introuvable : $f"
+                exit 1
+              fi
 
-          - script: |
-              set -euo pipefail
-              docker run --rm --network host --user "$(id -u):$(id -g)" \
-                -e SONAR_HOST_URL="${SONAR_HOST_URL}" \
-                -e SONAR_TOKEN="${SONAR_TOKEN}" \
-                -e SONAR_USER_HOME=/usr/src/.sonar \
-                -v "$(Build.SourcesDirectory)/frontend:/usr/src" \
-                sonarsource/sonar-scanner-cli:latest \
-                -Dsonar.projectVersion="$(imageTag)" \
-                -Dsonar.qualitygate.wait=true \
-                -Dsonar.qualitygate.timeout=300
-            displayName: Analyse SonarQube et Quality Gate (frontend)
-            env:
-              SONAR_TOKEN: $(SONAR_TOKEN)
+              docker run --rm -i \
+                "$(hadolintImage)" \
+                --failure-threshold error - < "$f"
+            done
+          displayName: 'Hadolint - analyse des Dockerfiles'
 
-          - script: |
-              set -euo pipefail
-              docker run --rm -v "$(Build.SourcesDirectory)/frontend:/src:ro" -v trivy-cache:/root/.cache/ \
-                $(trivyImage) fs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed \
-                --exit-code 1 --no-progress /src/package-lock.json
-            displayName: Analyse des dépendances npm (Trivy)
+        # Construction des manifestes Kubernetes
+        - script: |
+            set -euo pipefail
 
-          - script: |
-              set -euo pipefail
-              mkdir -p "$(artifactsDir)/frontend"
-              cp -r frontend/dist/stock-management-frontend/browser "$(artifactsDir)/frontend/browser"
-              cp frontend/nginx.conf frontend/security-headers.conf "$(artifactsDir)/frontend/"
-            displayName: Mise de côté de l'interface compilée
+            kustomize build deploy/k8s/overlays/onprem \
+              > "$(Agent.TempDirectory)/manifests.yaml"
 
-      # -----------------------------------------------------------------------
-      - job: Manifests
-        displayName: Contrôle des manifestes Kubernetes
-        dependsOn: Frontend
-        steps:
-          - checkout: self
-            clean: true
-          - script: python3 scripts/validate_manifests.py
-            displayName: validate_manifests.py (Kustomize, supervision, pipeline)
+            if [ ! -s "$(Agent.TempDirectory)/manifests.yaml" ]; then
+              echo "ERREUR : aucun manifeste Kubernetes généré."
+              exit 1
+            fi
+          displayName: 'Kustomize - construction des manifestes'
 
-  # ===========================================================================
-  - stage: Images
-    displayName: Images Docker -> Nexus
-    dependsOn: Build
-    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
-    jobs:
-      - job: BuildScanPush
-        displayName: Construction, analyse Trivy, publication
-        timeoutInMinutes: 45
-        steps:
-          - checkout: self
-            clean: true
+        # Validation structurelle Kubernetes
+        - script: |
+            set -euo pipefail
 
-          - script: |
-              set -euo pipefail
-              echo "${NEXUS_CI_PASSWORD}" | docker login "${NEXUS_REGISTRY}" -u "${NEXUS_CI_USER}" --password-stdin
-            displayName: Connexion au registre Nexus
-            env:
-              NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+            docker run --rm \
+              -v "$(Agent.TempDirectory):/m:ro" \
+              "$(kubeconformImage)" \
+              -strict \
+              -summary \
+              -ignore-missing-schemas \
+              /m/manifests.yaml
+          displayName: 'Kubeconform - validation Kubernetes'
 
-          - script: |
-              set -euo pipefail
-              scan() {
-                docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v trivy-cache:/root/.cache/ \
-                  $(trivyImage) image --severity CRITICAL --ignore-unfixed --exit-code 1 --no-progress "$1"
-              }
-              build_scan_push() {   # $1 = nom de l'image, $2 = Dockerfile, $3 = contexte, $4 = argument SERVICE
-                local repo="${NEXUS_REGISTRY}/makzeo/$1"
-                echo "==> ${repo}:$(imageTag)"
-                docker build -f "$2" --build-arg SERVICE="$4" --build-arg VERSION="$(imageTag)" \
-                  -t "${repo}:$(imageTag)" -t "${repo}:latest" "$3"
-                scan "${repo}:$(imageTag)"
-                docker push "${repo}:$(imageTag)"
-                docker push "${repo}:latest"
-              }
-              for svc in $(services); do
-                build_scan_push "${svc}" backend/Dockerfile.runtime "$(artifactsDir)/${svc}" "${svc}"
-              done
-              build_scan_push frontend frontend/Dockerfile.runtime "$(artifactsDir)/frontend" frontend
-            displayName: Construction, analyse et publication des 7 images
 
-          - script: docker logout "${NEXUS_REGISTRY}"
-            displayName: Déconnexion du registre
-            condition: always()
+# =============================================================================
+# STAGE 2 : BUILD
+# Backend Maven et Frontend Angular
+# =============================================================================
 
-          - script: docker image prune -f --filter "until=72h"
-            displayName: Nettoyage des images locales
-            condition: always()
+- stage: Build
+  displayName: '2. Build - compilation et artefacts'
+  dependsOn: Validate
+  condition: succeeded()
 
-  # ===========================================================================
-  - stage: Deploy
-    displayName: Déploiement Kubernetes
-    dependsOn: Images
-    condition: succeeded()
-    jobs:
-      - deployment: OnPrem
-        displayName: Cluster kubeadm VMware
-        environment: makzeo-onprem
-        strategy:
-          runOnce:
-            deploy:
-              steps:
-                - checkout: self
-                  clean: true
+  jobs:
 
-                - task: DownloadSecureFile@1
-                  name: kubeconfig
-                  displayName: Récupération du kubeconfig (compte ci-deployer)
-                  inputs:
-                    secureFile: makzeo-kubeconfig
+    # -------------------------------------------------------------------------
+    # JOB BACKEND
+    # -------------------------------------------------------------------------
 
-                - script: |
-                    set -euo pipefail
-                    export KUBECONFIG="$(kubeconfig.secureFilePath)"
-                    kubectl version
-                    kubectl get namespace stock-management
+    - job: Backend
+      displayName: 'Backend - Maven et JaCoCo'
+      timeoutInMinutes: 30
 
-                    echo "==> Secrets (valeurs du groupe makzeo-secrets, jamais stockées dans Git)"
-                    # Secrets facultatifs du module achats : ajoutés seulement s'ils sont définis dans le groupe
-                    # (une variable absente du groupe arrive sous la forme littérale "$(NOM)")
-                    optional=()
-                    for var in AI_API_KEY SERPER_API_KEY TAVILY_API_KEY SMTP_USERNAME SMTP_PASSWORD; do
-                      value="${!var:-}"
-                      if [ -n "$value" ] && [[ "$value" != '$('* ]]; then
-                        optional+=(--from-literal="${var}=${value}")
+      steps:
+        - checkout: self
+          clean: true
+
+        # Configuration Maven avec Nexus
+        - script: |
+            set -euo pipefail
+
+            cat > "$(MAVEN_SETTINGS)" <<'EOF'
+            <settings>
+              <servers>
+                <server>
+                  <id>nexus-releases</id>
+                  <username>${env.NEXUS_CI_USER}</username>
+                  <password>${env.NEXUS_CI_PASSWORD}</password>
+                </server>
+                <server>
+                  <id>nexus-snapshots</id>
+                  <username>${env.NEXUS_CI_USER}</username>
+                  <password>${env.NEXUS_CI_PASSWORD}</password>
+                </server>
+              </servers>
+              <mirrors>
+                <mirror>
+                  <id>nexus-public</id>
+                  <mirrorOf>*</mirrorOf>
+                  <url>${env.NEXUS_URL}/repository/maven-public/</url>
+                </mirror>
+              </mirrors>
+            </settings>
+            EOF
+
+            echo "Configuration Maven créée."
+          displayName: 'Configuration Maven Nexus'
+          env:
+            NEXUS_URL: $(NEXUS_URL)
+            NEXUS_CI_USER: $(NEXUS_CI_USER)
+            NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+
+        # PR : verify / main : deploy
+        - script: |
+            set -euo pipefail
+
+            GOAL="verify"
+
+            if [ "$(Build.SourceBranch)" = "refs/heads/main" ]; then
+              GOAL="deploy"
+            fi
+
+            echo "Objectif Maven : $GOAL"
+
+            mvn -B \
+              -s "$(MAVEN_SETTINGS)" \
+              -f backend/pom.xml \
+              -Pcoverage \
+              clean "$GOAL"
+          displayName: 'Maven - compilation et tests'
+          env:
+            NEXUS_URL: $(NEXUS_URL)
+            NEXUS_CI_USER: $(NEXUS_CI_USER)
+            NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+
+        # Publication des résultats de tests
+        - task: PublishTestResults@2
+          displayName: 'Publication des tests JUnit'
+          condition: succeededOrFailed()
+          inputs:
+            testResultsFormat: JUnit
+            testResultsFiles: 'backend/**/target/surefire-reports/TEST-*.xml'
+            searchFolder: $(Build.SourcesDirectory)
+            mergeTestResults: true
+            failTaskOnFailedTests: true
+            testRunTitle: 'Makzeo Backend Tests'
+
+        # Publication de la couverture JaCoCo
+        - task: PublishCodeCoverageResults@2
+          displayName: 'Publication de la couverture JaCoCo'
+          condition: succeededOrFailed()
+          inputs:
+            summaryFileLocation: '$(Build.SourcesDirectory)/backend/**/target/site/jacoco/jacoco.xml'
+            pathToSources: $(Build.SourcesDirectory)/backend
+            failIfCoverageEmpty: false
+
+        # Préparation des JAR pour les images Docker
+        - script: |
+            set -euo pipefail
+
+            OUT="$(Build.ArtifactStagingDirectory)/backend-jars"
+            mkdir -p "$OUT"
+
+            SERVICES=(
+              auth-service
+              product-service
+              supplier-service
+              stock-service
+              reporting-service
+              procurement-service
+            )
+
+            for svc in "${SERVICES[@]}"; do
+              DIR="backend/${svc}/target"
+
+              if [ ! -d "$DIR" ]; then
+                echo "ERREUR : dossier introuvable : $DIR"
+                exit 1
+              fi
+
+              mapfile -t JARS < <(
+                find "$DIR" -maxdepth 1 -type f -name '*.jar' \
+                  ! -name '*-original.jar' \
+                  ! -name '*-sources.jar' \
+                  ! -name '*-javadoc.jar' \
+                  ! -name '*-tests.jar'
+              )
+
+              if [ "${#JARS[@]}" -ne 1 ]; then
+                echo "ERREUR : ${#JARS[@]} JAR trouvés pour $svc."
+                printf '%s\n' "${JARS[@]}"
+                exit 1
+              fi
+
+              mkdir -p "$OUT/$svc"
+              cp "${JARS[0]}" "$OUT/$svc/app.jar"
+
+              echo "JAR préparé : $svc"
+            done
+          displayName: 'Préparation des 6 JAR applicatifs'
+
+        - task: PublishPipelineArtifact@1
+          displayName: 'Publication backend-jars'
+          inputs:
+            targetPath: $(Build.ArtifactStagingDirectory)/backend-jars
+            artifact: backend-jars
+
+
+    # -------------------------------------------------------------------------
+    # JOB FRONTEND
+    # -------------------------------------------------------------------------
+
+    - job: Frontend
+      displayName: 'Frontend - Angular'
+      timeoutInMinutes: 25
+
+      steps:
+        - checkout: self
+          clean: true
+
+        # Configuration npm temporaire vers Nexus
+        - script: |
+            set -euo pipefail
+
+            AUTH="$(printf '%s:%s' "$NEXUS_CI_USER" "$NEXUS_CI_PASSWORD" | base64 -w 0)"
+
+            cat > frontend/.npmrc <<EOF
+            registry=${NEXUS_URL}/repository/npm-proxy/
+            always-auth=true
+            //192.168.80.10:8081/repository/npm-proxy/:_auth=${AUTH}
+            EOF
+
+            chmod 600 frontend/.npmrc
+          displayName: 'Configuration npm Nexus'
+          env:
+            NEXUS_URL: $(NEXUS_URL)
+            NEXUS_CI_USER: $(NEXUS_CI_USER)
+            NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+
+        - script: |
+            set -euo pipefail
+
+            cd frontend
+
+            npm ci --no-audit --no-fund
+            npx ng build --configuration production
+          displayName: 'Installation npm et build Angular'
+
+        # Préparation de l'artefact frontend
+        - script: |
+            set -euo pipefail
+
+            DIST="frontend/dist"
+            OUT="$(Build.ArtifactStagingDirectory)/frontend-dist"
+
+            mkdir -p "$OUT"
+
+            mapfile -t BROWSERS < <(find "$DIST" -type d -name browser)
+
+            if [ "${#BROWSERS[@]}" -ne 1 ]; then
+              echo "ERREUR : dossier browser introuvable ou ambigu."
+              find "$DIST" -maxdepth 4 -type d
+              exit 1
+            fi
+
+            cp -a "${BROWSERS[0]}" "$OUT/browser"
+
+            for f in nginx.conf security-headers.conf; do
+              if [ ! -f "frontend/$f" ]; then
+                echo "ERREUR : fichier introuvable : frontend/$f"
+                exit 1
+              fi
+
+              cp "frontend/$f" "$OUT/"
+            done
+
+            echo "Artefact frontend préparé."
+          displayName: 'Préparation de frontend-dist'
+
+        - task: PublishPipelineArtifact@1
+          displayName: 'Publication frontend-dist'
+          inputs:
+            targetPath: $(Build.ArtifactStagingDirectory)/frontend-dist
+            artifact: frontend-dist
+
+
+# =============================================================================
+# STAGE 3 : QUALITY
+# Analyse SonarQube Backend et Frontend
+# =============================================================================
+
+- stage: Quality
+  displayName: '3. Quality - SonarQube'
+  dependsOn: Build
+  condition: succeeded()
+
+  jobs:
+
+    # -------------------------------------------------------------------------
+    # BACKEND SONARQUBE
+    # -------------------------------------------------------------------------
+
+    - job: BackendQuality
+      displayName: 'SonarQube - Backend'
+      timeoutInMinutes: 30
+
+      steps:
+        - checkout: self
+          clean: true
+          fetchDepth: 0
+
+        - script: |
+            set -euo pipefail
+
+            cat > "$(MAVEN_SETTINGS)" <<'EOF'
+            <settings>
+              <servers>
+                <server>
+                  <id>nexus-releases</id>
+                  <username>${env.NEXUS_CI_USER}</username>
+                  <password>${env.NEXUS_CI_PASSWORD}</password>
+                </server>
+                <server>
+                  <id>nexus-snapshots</id>
+                  <username>${env.NEXUS_CI_USER}</username>
+                  <password>${env.NEXUS_CI_PASSWORD}</password>
+                </server>
+              </servers>
+              <mirrors>
+                <mirror>
+                  <id>nexus-public</id>
+                  <mirrorOf>*</mirrorOf>
+                  <url>${env.NEXUS_URL}/repository/maven-public/</url>
+                </mirror>
+              </mirrors>
+            </settings>
+            EOF
+
+            mvn -B \
+              -s "$(MAVEN_SETTINGS)" \
+              -f backend/pom.xml \
+              -Pcoverage \
+              clean verify \
+              "$(sonarMavenPlugin):sonar" \
+              -Dsonar.host.url="$(SONAR_HOST_URL)" \
+              -Dsonar.projectKey=makzeo-backend \
+              -Dsonar.projectName="Makzeo Backend" \
+              -Dsonar.projectVersion="$(Build.BuildNumber)" \
+              -Dsonar.coverage.jacoco.xmlReportPaths='**/target/site/jacoco/jacoco.xml' \
+              -Dsonar.qualitygate.wait=true \
+              -Dsonar.qualitygate.timeout=300
+          displayName: 'Analyse SonarQube Backend + Quality Gate'
+          env:
+            SONAR_TOKEN: $(SONAR_TOKEN)
+            SONAR_HOST_URL: $(SONAR_HOST_URL)
+            NEXUS_URL: $(NEXUS_URL)
+            NEXUS_CI_USER: $(NEXUS_CI_USER)
+            NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+
+
+    # -------------------------------------------------------------------------
+    # FRONTEND SONARQUBE
+    # -------------------------------------------------------------------------
+
+    - job: FrontendQuality
+      displayName: 'SonarQube - Frontend'
+      timeoutInMinutes: 20
+
+      steps:
+        - checkout: self
+          clean: true
+          fetchDepth: 0
+
+        - script: |
+            set -euo pipefail
+
+            if [ ! -f frontend/sonar-project.properties ]; then
+              echo "ERREUR : frontend/sonar-project.properties introuvable."
+              exit 1
+            fi
+
+            docker run --rm \
+              --network host \
+              -e SONAR_HOST_URL="$(SONAR_HOST_URL)" \
+              -e SONAR_TOKEN="$SONAR_TOKEN" \
+              -v "$(Build.SourcesDirectory)/frontend:/usr/src:ro" \
+              -v "$(Agent.TempDirectory)/sonar-cache:/opt/sonar-scanner/.sonar/cache" \
+              "$(sonarScannerImage)" \
+              -Dsonar.projectKey=makzeo-frontend \
+              -Dsonar.projectName="Makzeo Frontend" \
+              -Dsonar.projectVersion="$(Build.BuildNumber)" \
+              -Dsonar.sources=src \
+              -Dsonar.exclusions="**/node_modules/**,**/dist/**,**/*.spec.ts" \
+              -Dsonar.sourceEncoding=UTF-8 \
+              -Dsonar.qualitygate.wait=true \
+              -Dsonar.qualitygate.timeout=300
+          displayName: 'Analyse SonarQube Frontend + Quality Gate'
+          env:
+            SONAR_TOKEN: $(SONAR_TOKEN)
+            SONAR_HOST_URL: $(SONAR_HOST_URL)
+
+
+# =============================================================================
+# STAGE 4 : SECURITY
+# Analyse des dépendances et de la configuration avec Trivy
+# =============================================================================
+
+- stage: Security
+  displayName: '4. Security - Trivy'
+  dependsOn: Build
+  condition: succeeded()
+
+  jobs:
+    - job: Trivy
+      displayName: 'Analyse des dépendances'
+      timeoutInMinutes: 25
+
+      steps:
+        - checkout: self
+          clean: true
+
+        # Scan des dépendances Maven et npm
+        - script: |
+            set -euo pipefail
+
+            trivy() {
+              docker run --rm \
+                -v "$(Build.SourcesDirectory):/src:ro" \
+                -v trivy-cache:/root/.cache/ \
+                "$(trivyImage)" "$@"
+            }
+
+            echo "==> Scan des dépendances Maven"
+
+            trivy fs \
+              --scanners vuln \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --exit-code 1 \
+              --no-progress \
+              /src/backend
+
+            echo "==> Scan des dépendances npm"
+
+            trivy fs \
+              --scanners vuln \
+              --severity HIGH,CRITICAL \
+              --ignore-unfixed \
+              --exit-code 1 \
+              --no-progress \
+              --skip-dirs /src/frontend/node_modules \
+              --skip-dirs /src/frontend/dist \
+              /src/frontend
+          displayName: 'Trivy - vulnérabilités HIGH et CRITICAL'
+
+        # Scan de configuration non bloquant
+        - script: |
+            set -euo pipefail
+
+            docker run --rm \
+              -v "$(Build.SourcesDirectory):/src:ro" \
+              -v trivy-cache:/root/.cache/ \
+              "$(trivyImage)" \
+              config \
+              --severity HIGH,CRITICAL \
+              --exit-code 0 \
+              --format table \
+              --no-progress \
+              /src/deploy/k8s
+          displayName: 'Trivy - configuration Kubernetes (rapport)'
+
+
+# =============================================================================
+# STAGE 5 : IMAGES
+# Construction, analyse et publication des 7 images Docker
+# Réservé à main
+# =============================================================================
+
+- stage: Images
+  displayName: '5. Images - Docker et Nexus'
+  dependsOn:
+    - Build
+    - Quality
+    - Security
+
+  condition: and(
+    succeeded(),
+    eq(variables['Build.SourceBranch'], 'refs/heads/main')
+    )
+
+  jobs:
+    - job: DockerImages
+      displayName: 'Construction et publication des images'
+      timeoutInMinutes: 60
+
+      steps:
+        - checkout: self
+          clean: true
+
+        - task: DownloadPipelineArtifact@2
+          displayName: 'Téléchargement backend-jars'
+          inputs:
+            artifact: backend-jars
+            path: $(Pipeline.Workspace)/backend-jars
+
+        - task: DownloadPipelineArtifact@2
+          displayName: 'Téléchargement frontend-dist'
+          inputs:
+            artifact: frontend-dist
+            path: $(Pipeline.Workspace)/frontend-dist
+
+        - script: |
+            set -euo pipefail
+
+            echo "$NEXUS_CI_PASSWORD" | docker login "$(NEXUS_REGISTRY)" \
+              --username "$(NEXUS_CI_USER)" \
+              --password-stdin
+
+            SBOM_DIR="$(Build.ArtifactStagingDirectory)/sbom"
+            mkdir -p "$SBOM_DIR"
+
+            trivy() {
+              docker run --rm \
+                -v /var/run/docker.sock:/var/run/docker.sock \
+                -v trivy-cache:/root/.cache/ \
+                "$(trivyImage)" "$@"
+            }
+
+            build_scan_push() {
+              local name="$1"
+              local dockerfile="$2"
+              local context="$3"
+              local image="$(NEXUS_REGISTRY)/makzeo/${name}:$(imageTag)"
+              local latest="$(NEXUS_REGISTRY)/makzeo/${name}:latest"
+              local sbom_file="${SBOM_DIR}/${name}.cdx.json"
+
+              echo "=================================================="
+              echo "Construction : $image"
+
+              docker build \
+                --pull \
+                --build-arg VERSION="$(imageTag)" \
+                ${name:+} \
+                -f "$dockerfile" \
+                -t "$image" \
+                "$context"
+
+              echo "==> Génération SBOM : $name"
+
+              trivy image \
+                --format cyclonedx \
+                --output "$sbom_file" \
+                --quiet \
+                "$image"
+
+              if [ ! -s "$sbom_file" ]; then
+                echo "ERREUR : SBOM absent pour $name"
+                return 1
+              fi
+
+              echo "==> Scan de sécurité : $name"
+
+              trivy image \
+                --scanners vuln \
+                --severity HIGH,CRITICAL \
+                --ignore-unfixed \
+                --exit-code 1 \
+                --no-progress \
+                "$image"
+
+              echo "==> Publication : $name"
+
+              docker tag "$image" "$latest"
+              docker push "$image"
+              docker push "$latest"
+
+              docker image rm "$image" "$latest" || true
+            }
+
+            SERVICES=(
+              auth-service
+              product-service
+              supplier-service
+              stock-service
+              reporting-service
+              procurement-service
+            )
+
+            for svc in "${SERVICES[@]}"; do
+              build_scan_push \
+                "$svc" \
+                "$(Build.SourcesDirectory)/backend/Dockerfile.runtime" \
+                "$(Pipeline.Workspace)/backend-jars/$svc"
+            done
+
+            build_scan_push \
+              frontend \
+              "$(Build.SourcesDirectory)/frontend/Dockerfile.runtime" \
+              "$(Pipeline.Workspace)/frontend-dist"
+
+            echo "==> Vérification des 7 SBOM"
+
+            COUNT="$(find "$SBOM_DIR" -maxdepth 1 -type f -name '*.cdx.json' | wc -l)"
+
+            if [ "$COUNT" -ne 7 ]; then
+              echo "ERREUR : $COUNT SBOM générés au lieu de 7."
+              exit 1
+            fi
+
+            echo "Les 7 images ont été construites, analysées et publiées."
+          displayName: 'Build, scan, SBOM et push Nexus'
+          env:
+            NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+            NEXUS_CI_USER: $(NEXUS_CI_USER)
+
+        - task: PublishPipelineArtifact@1
+          displayName: 'Publication des SBOM'
+          inputs:
+            targetPath: $(Build.ArtifactStagingDirectory)/sbom
+            artifact: image-sboms
+
+
+# =============================================================================
+# STAGE 6 : DEPLOY
+# Déploiement Kubernetes après approbation de l'environnement
+# =============================================================================
+
+- stage: Deploy
+  displayName: '6. Deploy - Kubernetes'
+  dependsOn: Images
+
+  condition: and(
+    succeeded(),
+    eq(variables['Build.SourceBranch'], 'refs/heads/main')
+    )
+
+  jobs:
+    - deployment: OnPrem
+      displayName: 'Cluster kubeadm - 3 VM'
+      environment: makzeo-onprem
+      timeoutInMinutes: 30
+
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+
+              - checkout: self
+                clean: true
+
+              - task: DownloadSecureFile@1
+                name: kubeconfig
+                displayName: 'Kubeconfig ci-deployer'
+                inputs:
+                  secureFile: makzeo-kubeconfig
+
+              # Sauvegarde des anciennes images
+              - script: |
+                  set -euo pipefail
+
+                  export KUBECONFIG="$(kubeconfig.secureFilePath)"
+
+                  NAMESPACE="$(namespace)"
+                  BACKUP="$(Build.ArtifactStagingDirectory)/previous-images.txt"
+
+                  mkdir -p "$(Build.ArtifactStagingDirectory)"
+                  : > "$BACKUP"
+
+                  kubectl version
+                  kubectl get namespace "$NAMESPACE"
+
+                  echo "==> Sauvegarde des images précédentes"
+
+                  DEPLOYMENTS=(
+                    auth-service
+                    product-service
+                    supplier-service
+                    stock-service
+                    reporting-service
+                    procurement-service
+                    frontend
+                  )
+
+                  FOUND=0
+
+                  for d in "${DEPLOYMENTS[@]}"; do
+                    if kubectl -n "$NAMESPACE" get deployment "$d" >/dev/null 2>&1; then
+
+                      LINE="$(kubectl -n "$NAMESPACE" get deployment "$d" \
+                        -o jsonpath='{.metadata.name}={.spec.template.spec.containers[0].name}={.spec.template.spec.containers[0].image}')"
+
+                      if [ -z "$LINE" ]; then
+                        echo "ERREUR : image introuvable pour $d"
+                        exit 1
                       fi
-                    done
-                    kubectl -n stock-management create secret generic stock-secrets \
-                      --from-literal=POSTGRES_USER=postgres \
-                      --from-literal=POSTGRES_PASSWORD="${POSTGRES_PASSWORD}" \
-                      --from-literal=JWT_SECRET="${JWT_SECRET}" \
-                      --from-literal=ADMIN_PASSWORD="${ADMIN_PASSWORD}" \
-                      "${optional[@]}" \
-                      --dry-run=client -o yaml | kubectl apply -f -
-                    kubectl -n stock-management create secret docker-registry nexus-registry \
-                      --docker-server="${NEXUS_REGISTRY}" \
-                      --docker-username="${NEXUS_CI_USER}" \
-                      --docker-password="${NEXUS_CI_PASSWORD}" \
-                      --dry-run=client -o yaml | kubectl apply -f -
 
-                    echo "==> Images du build $(imageTag)"
-                    cd deploy/k8s/overlays/onprem
-                    for svc in $(services) frontend; do
-                      kustomize edit set image "stock-management/${svc}=${NEXUS_REGISTRY}/makzeo/${svc}:$(imageTag)"
-                    done
-                    kustomize build . > "$(Build.ArtifactStagingDirectory)/manifests-$(imageTag).yaml"
+                      echo "$LINE" >> "$BACKUP"
+                      FOUND=$((FOUND + 1))
+                    fi
+                  done
 
-                    echo "==> Validation par l'API server, puis application"
-                    kubectl apply --dry-run=server -f "$(Build.ArtifactStagingDirectory)/manifests-$(imageTag).yaml"
-                    kubectl apply -f "$(Build.ArtifactStagingDirectory)/manifests-$(imageTag).yaml"
+                  if [ "$FOUND" -eq 0 ]; then
+                    echo "FIRST_DEPLOY=true" > "$BACKUP"
+                    echo "Premier déploiement : aucune ancienne image."
+                  elif [ "$FOUND" -ne 7 ]; then
+                    echo "ERREUR : seulement $FOUND/7 Deployments trouvés."
+                    exit 1
+                  fi
 
-                    echo "==> Attente des déploiements"
-                    kubectl -n stock-management rollout status statefulset/postgres --timeout=300s
-                    for d in $(services) frontend; do
-                      kubectl -n stock-management rollout status "deployment/${d}" --timeout=420s
-                    done
-                    kubectl -n stock-management get pods -o wide
-                  displayName: Déploiement de la version $(imageTag)
-                  env:
-                    POSTGRES_PASSWORD: $(POSTGRES_PASSWORD)
-                    JWT_SECRET: $(JWT_SECRET)
-                    ADMIN_PASSWORD: $(ADMIN_PASSWORD)
-                    NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
-                    AI_API_KEY: $(AI_API_KEY)
-                    SERPER_API_KEY: $(SERPER_API_KEY)
-                    TAVILY_API_KEY: $(TAVILY_API_KEY)
-                    SMTP_USERNAME: $(SMTP_USERNAME)
-                    SMTP_PASSWORD: $(SMTP_PASSWORD)
+                  echo "==> Backup terminé"
+                  cat "$BACKUP"
+                displayName: 'Sauvegarde des images précédentes'
 
-                - task: PublishPipelineArtifact@1
-                  displayName: Archivage des manifestes appliqués
-                  inputs:
-                    targetPath: $(Build.ArtifactStagingDirectory)
-                    artifact: manifests
+              # Contrôle des secrets obligatoires
+              - script: |
+                  set -euo pipefail
 
-  # ===========================================================================
-  - stage: Smoke
-    displayName: Test de bout en bout
-    dependsOn: Deploy
-    condition: succeeded()
-    jobs:
-      - job: E2E
-        displayName: Scénario complet via l'Ingress
-        steps:
-          - checkout: self
-            clean: true
-          - script: python3 backend/scripts/e2e_test.py --gateway "$(APP_URL)"
-            displayName: e2e_test.py sur $(APP_URL)
-            env:
-              ADMIN_PASSWORD: $(ADMIN_PASSWORD)
+                  for var in POSTGRES_PASSWORD JWT_SECRET ADMIN_PASSWORD NEXUS_CI_PASSWORD; do
+                    value="${!var:-}"
 
-  # ===========================================================================
-  - stage: Monitoring
-    displayName: Vérification de la supervision
-    dependsOn: Smoke
-    condition: succeeded()
-    jobs:
-      - job: Prometheus
-        displayName: Cibles Prometheus et alertes
-        steps:
-          - checkout: self
-            clean: true
-          - task: DownloadSecureFile@1
-            name: kubeconfig
-            displayName: Récupération du kubeconfig (compte ci-deployer)
-            inputs:
-              secureFile: makzeo-kubeconfig
-          - script: bash ci/scripts/check-prometheus.sh
-            displayName: Collecte des métriques et alertes critiques
-            env:
-              KUBECONFIG: $(kubeconfig.secureFilePath)
+                    if [ -z "$value" ] || [[ "$value" =~ ^\$\([A-Za-z0-9_]+\)$ ]]; then
+                      echo "ERREUR : variable obligatoire absente : $var"
+                      exit 1
+                    fi
+                  done
+
+                  echo "Secrets obligatoires disponibles."
+                displayName: 'Vérification des secrets obligatoires'
+                env:
+                  POSTGRES_PASSWORD: $(POSTGRES_PASSWORD)
+                  JWT_SECRET: $(JWT_SECRET)
+                  ADMIN_PASSWORD: $(ADMIN_PASSWORD)
+                  NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+
+              # Génération et validation des manifestes
+              - script: |
+                  set -euo pipefail
+
+                  cd "$(Build.SourcesDirectory)/deploy/k8s/overlays/onprem"
+
+                  echo "==> Configuration des images $(imageTag)"
+
+                  for svc in $(services) frontend; do
+                    kustomize edit set image \
+                      "stock-management/${svc}=$(NEXUS_REGISTRY)/makzeo/${svc}:$(imageTag)"
+                  done
+
+                  MANIFEST="$(Build.ArtifactStagingDirectory)/manifests-$(imageTag).yaml"
+
+                  kustomize build . > "$MANIFEST"
+
+                  if [ ! -s "$MANIFEST" ]; then
+                    echo "ERREUR : manifeste vide."
+                    exit 1
+                  fi
+
+                  export KUBECONFIG="$(kubeconfig.secureFilePath)"
+
+                  kubectl apply --dry-run=server -f "$MANIFEST"
+
+                  echo "Manifestes validés."
+                displayName: 'Génération et validation API Server'
+
+              # Publication AVANT les changements du cluster
+              - task: PublishPipelineArtifact@1
+                displayName: 'Publication du backup et des manifestes'
+                inputs:
+                  targetPath: $(Build.ArtifactStagingDirectory)
+                  artifact: manifests
+
+              # Création / mise à jour des secrets
+              - script: |
+                  set -euo pipefail
+
+                  export KUBECONFIG="$(kubeconfig.secureFilePath)"
+                  NAMESPACE="$(namespace)"
+
+                  optional=()
+
+                  for var in AI_API_KEY SERPER_API_KEY TAVILY_API_KEY SMTP_USERNAME SMTP_PASSWORD; do
+                    value="${!var:-}"
+
+                    if [ -n "$value" ] && [[ ! "$value" =~ ^\$\([A-Za-z0-9_]+\)$ ]]; then
+                      optional+=(--from-literal="${var}=${value}")
+                    fi
+                  done
+
+                  kubectl -n "$NAMESPACE" create secret generic stock-secrets \
+                    --from-literal=POSTGRES_USER=postgres \
+                    --from-literal=POSTGRES_PASSWORD="${POSTGRES_PASSWORD}" \
+                    --from-literal=JWT_SECRET="${JWT_SECRET}" \
+                    --from-literal=ADMIN_PASSWORD="${ADMIN_PASSWORD}" \
+                    "${optional[@]}" \
+                    --dry-run=client -o yaml | kubectl apply -f -
+
+                  kubectl -n "$NAMESPACE" create secret docker-registry nexus-registry \
+                    --docker-server="$(NEXUS_REGISTRY)" \
+                    --docker-username="$(NEXUS_CI_USER)" \
+                    --docker-password="${NEXUS_CI_PASSWORD}" \
+                    --dry-run=client -o yaml | kubectl apply -f -
+
+                  echo "Secrets mis à jour."
+                displayName: 'Création et mise à jour des secrets'
+                env:
+                  POSTGRES_PASSWORD: $(POSTGRES_PASSWORD)
+                  JWT_SECRET: $(JWT_SECRET)
+                  ADMIN_PASSWORD: $(ADMIN_PASSWORD)
+                  NEXUS_CI_PASSWORD: $(NEXUS_CI_PASSWORD)
+                  AI_API_KEY: $(AI_API_KEY)
+                  SERPER_API_KEY: $(SERPER_API_KEY)
+                  TAVILY_API_KEY: $(TAVILY_API_KEY)
+                  SMTP_USERNAME: $(SMTP_USERNAME)
+                  SMTP_PASSWORD: $(SMTP_PASSWORD)
+
+              # Application Kubernetes et attente des Pods
+              - script: |
+                  set -euo pipefail
+
+                  export KUBECONFIG="$(kubeconfig.secureFilePath)"
+                  NAMESPACE="$(namespace)"
+                  MANIFEST="$(Build.ArtifactStagingDirectory)/manifests-$(imageTag).yaml"
+
+                  echo "==> Application des manifestes"
+                  kubectl apply -f "$MANIFEST"
+
+                  echo "==> Attente de PostgreSQL"
+
+                  kubectl -n "$NAMESPACE" rollout status \
+                    statefulset/postgres --timeout=300s
+
+                  echo "==> Attente des Deployments"
+
+                  for d in $(services) frontend; do
+                    kubectl -n "$NAMESPACE" rollout status \
+                      "deployment/${d}" --timeout=420s
+                  done
+
+                  kubectl -n "$NAMESPACE" get pods -o wide
+                displayName: 'Déploiement de la version $(imageTag)'
+
+
+# =============================================================================
+# STAGE 7 : SMOKE
+# Test de disponibilité et tests E2E
+# =============================================================================
+
+- stage: Smoke
+  displayName: '7. Smoke - tests E2E'
+  dependsOn: Deploy
+
+  condition: and(
+    succeeded(),
+    eq(variables['Build.SourceBranch'], 'refs/heads/main')
+    )
+
+  jobs:
+    - job: E2E
+      displayName: 'Tests fonctionnels via Ingress'
+      timeoutInMinutes: 15
+
+      steps:
+        - checkout: self
+          clean: true
+
+        # Attente de la disponibilité de l'application
+        - script: |
+            set -euo pipefail
+
+            URL="$(APP_URL)"
+            READY=0
+
+            echo "==> Attente de $URL"
+
+            for i in $(seq 1 24); do
+              CODE="$(curl -sS -o /dev/null -w '%{http_code}' \
+                --connect-timeout 5 --max-time 10 "$URL" || true)"
+
+              echo "Tentative $i/24 : HTTP $CODE"
+
+              if [ "$CODE" = "200" ]; then
+                READY=1
+                break
+              fi
+
+              sleep 5
+            done
+
+            if [ "$READY" -ne 1 ]; then
+              echo "ERREUR : application inaccessible après 24 tentatives."
+              exit 1
+            fi
+          displayName: 'Attente HTTP 200 sur Ingress'
+
+        # Tests de bout en bout
+        - script: |
+            set -euo pipefail
+
+            command -v python3 >/dev/null 2>&1 || {
+              echo "ERREUR : python3 absent."
+              exit 1
+            }
+
+            if [ ! -f backend/scripts/e2e_test.py ]; then
+              echo "ERREUR : script E2E introuvable."
+              exit 1
+            fi
+
+            python3 backend/scripts/e2e_test.py \
+              --gateway "$APP_URL"
+          displayName: 'Exécution des tests E2E'
+          env:
+            APP_URL: $(APP_URL)
+            ADMIN_PASSWORD: $(ADMIN_PASSWORD)
+
+
+# =============================================================================
+# STAGE 8 : MONITORING
+# Vérification de Prometheus et des alertes
+# =============================================================================
+
+- stage: Monitoring
+  displayName: '8. Monitoring - Prometheus'
+  dependsOn: Smoke
+
+  condition: and(
+    succeeded(),
+    eq(variables['Build.SourceBranch'], 'refs/heads/main')
+    )
+
+  jobs:
+    - job: Prometheus
+      displayName: 'Contrôle de la supervision'
+      timeoutInMinutes: 15
+
+      steps:
+        - task: DownloadSecureFile@1
+          name: kubeconfig
+          displayName: 'Kubeconfig ci-deployer'
+          inputs:
+            secureFile: makzeo-kubeconfig
+
+        - script: |
+            set -euo pipefail
+
+            export KUBECONFIG="$(kubeconfig.secureFilePath)"
+
+            echo "==> Vérification des permissions Prometheus"
+
+            kubectl auth can-i get services/proxy -n monitoring
+
+            if [ "$(kubectl auth can-i get services/proxy -n monitoring)" != "yes" ]; then
+              echo "ERREUR : accès services/proxy refusé."
+              exit 1
+            fi
+
+            PROM="/api/v1/namespaces/monitoring/services/kps-prometheus:9090/proxy"
+
+            SERVICES=(
+              auth-service
+              product-service
+              supplier-service
+              stock-service
+              reporting-service
+              procurement-service
+            )
+
+            echo "==> Attente de la collecte Prometheus"
+
+            READY=0
+
+            for attempt in $(seq 1 20); do
+              FOUND=0
+
+              for svc in "${SERVICES[@]}"; do
+                QUERY="up{namespace=\"$(namespace)\",job=\"${svc}\"}"
+
+                ENCODED="$(python3 -c \
+                  'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
+                  "$QUERY")"
+
+                RESPONSE="$(kubectl get --raw \
+                  "${PROM}/api/v1/query?query=${ENCODED}" 2>/dev/null || true)"
+
+                if echo "$RESPONSE" | python3 -c '
+            import json,sys
+            try:
+                d=json.load(sys.stdin)
+                assert d["status"] == "success"
+                assert d["data"]["resultType"] == "vector"
+                assert len(d["data"]["result"]) > 0
+                assert float(d["data"]["result"][0]["value"][1]) == 1
+            except Exception:
+                sys.exit(1)
+            '; then
+                  echo "OK : $svc"
+                  FOUND=$((FOUND + 1))
+                else
+                  echo "En attente : $svc"
+                fi
+              done
+
+              if [ "$FOUND" -eq 6 ]; then
+                READY=1
+                break
+              fi
+
+              sleep 15
+            done
+
+            if [ "$READY" -ne 1 ]; then
+              echo "ERREUR : tous les services ne sont pas collectés."
+              exit 1
+            fi
+
+            echo "==> Vérification des alertes critiques"
+
+            ALERT_QUERY='ALERTS{alertstate="firing",severity="critical"}'
+
+            ALERT_ENCODED="$(python3 -c \
+              'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' \
+              "$ALERT_QUERY")"
+
+            ALERT_RESPONSE="$(kubectl get --raw \
+              "${PROM}/api/v1/query?query=${ALERT_ENCODED}")"
+
+            echo "$ALERT_RESPONSE" | python3 -c '
+            import json,sys
+            d=json.load(sys.stdin)
+            if d["status"] != "success":
+                raise SystemExit("ERREUR : requête Prometheus invalide")
+            count=len(d["data"]["result"])
+            print("Alertes critiques actives :", count)
+            if count > 0:
+                raise SystemExit("ERREUR : alertes critiques en cours")
+            '
+
+            echo "Monitoring validé."
+          displayName: 'Vérification Prometheus et alertes'
+
+
+# =============================================================================
+# STAGE 9 : ROLLBACK
+# Restauration des images précédentes si Deploy, Smoke ou Monitoring échoue
+# =============================================================================
+
+- stage: Rollback
+  displayName: '9. Rollback - restauration'
+  dependsOn:
+    - Deploy
+    - Smoke
+    - Monitoring
+
+  condition: and(
+    eq(variables['Build.SourceBranch'], 'refs/heads/main'),
+    or(
+      eq(dependencies.Deploy.result, 'Failed'),
+      eq(dependencies.Smoke.result, 'Failed'),
+      eq(dependencies.Monitoring.result, 'Failed')
+    )
+    )
+
+  jobs:
+    - deployment: Restore
+      displayName: 'Restauration de la version précédente'
+      environment: makzeo-onprem
+      timeoutInMinutes: 30
+
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+
+              - task: DownloadSecureFile@1
+                name: kubeconfig
+                displayName: 'Kubeconfig ci-deployer'
+                inputs:
+                  secureFile: makzeo-kubeconfig
+
+              - task: DownloadPipelineArtifact@2
+                displayName: 'Téléchargement du backup'
+                continueOnError: true
+                inputs:
+                  artifact: manifests
+                  path: $(Pipeline.Workspace)/rollback
+
+              - script: |
+                  set -euo pipefail
+
+                  export KUBECONFIG="$(kubeconfig.secureFilePath)"
+                  NAMESPACE="$(namespace)"
+                  BACKUP="$(Pipeline.Workspace)/rollback/previous-images.txt"
+
+                  if [ ! -s "$BACKUP" ]; then
+                    echo "ERREUR : previous-images.txt absent ou vide."
+                    echo "Impossible de restaurer automatiquement."
+                    exit 1
+                  fi
+
+                  if grep -qx 'FIRST_DEPLOY=true' "$BACKUP"; then
+                    echo "Premier déploiement : aucune ancienne version."
+                    echo "Rollback automatique impossible."
+                    exit 1
+                  fi
+
+                  DEPLOYMENTS=(
+                    auth-service
+                    product-service
+                    supplier-service
+                    stock-service
+                    reporting-service
+                    procurement-service
+                    frontend
+                  )
+
+                  declare -A RESTORED
+
+                  while IFS='=' read -r deployment container image; do
+                    [ -z "${deployment:-}" ] && continue
+
+                    if [ -z "${container:-}" ] || [ -z "${image:-}" ]; then
+                      echo "ERREUR : ligne de backup invalide."
+                      exit 1
+                    fi
+
+                    case "$image" in
+                      192.168.80.10:8083/makzeo/*) ;;
+                      *)
+                        echo "ERREUR : image inattendue : $image"
+                        exit 1
+                        ;;
+                    esac
+
+                    echo "Restauration : $deployment / $container -> $image"
+
+                    kubectl -n "$NAMESPACE" set image \
+                      "deployment/${deployment}" \
+                      "${container}=${image}"
+
+                    RESTORED["$deployment"]=1
+                  done < "$BACKUP"
+
+                  for d in "${DEPLOYMENTS[@]}"; do
+                    if [ -z "${RESTORED[$d]:-}" ]; then
+                      echo "ERREUR : backup incomplet pour $d"
+                      exit 1
+                    fi
+
+                    kubectl -n "$NAMESPACE" rollout status \
+                      "deployment/${d}" --timeout=420s
+                  done
+
+                  echo "==> État final après Rollback"
+                  kubectl -n "$NAMESPACE" get pods -o wide
+
+                  echo "Rollback terminé."
+                displayName: 'Restauration des anciennes images'
