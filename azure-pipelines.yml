@@ -111,6 +111,9 @@ variables:
   - name: sonarMavenPlugin
     value: 'org.sonarsource.scanner.maven:sonar-maven-plugin:5.1.0.4751'
 
+  - name: MAVEN_OPTS
+    value: '-Xmx1g'
+
 
 # =============================================================================
 # STAGE 1 : VALIDATE
@@ -556,6 +559,7 @@ stages:
               -v "$(Build.SourcesDirectory)/frontend:/usr/src" \
               "$(sonarScannerImage)" \
               -Dsonar.projectKey=makzeo-frontend \
+              -Dsonar.working.directory=/usr/src/.scannerwork \
               -Dsonar.projectName="Makzeo Frontend" \
               -Dsonar.projectVersion="$(Build.BuildNumber)" \
               -Dsonar.sources=src \
