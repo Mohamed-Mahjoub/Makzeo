@@ -1010,13 +1010,13 @@ stages:
                   echo "==> Attente de PostgreSQL"
 
                   kubectl -n "$NAMESPACE" rollout status \
-                    statefulset/postgres --timeout=300s
+                    statefulset/postgres --timeout=600s
 
                   echo "==> Attente des Deployments"
 
                   for d in $(services) frontend; do
                     kubectl -n "$NAMESPACE" rollout status \
-                      "deployment/${d}" --timeout=420s
+                      "deployment/${d}" --timeout=600s
                   done
 
                   kubectl -n "$NAMESPACE" get pods -o wide
@@ -1329,7 +1329,7 @@ stages:
                     fi
 
                     kubectl -n "$NAMESPACE" rollout status \
-                      "deployment/${d}" --timeout=420s
+                      "deployment/${d}" --timeout=600s
                   done
 
                   echo "==> État final après Rollback"
