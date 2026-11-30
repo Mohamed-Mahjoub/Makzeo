@@ -727,7 +727,7 @@ stages:
 
               # Sortie standard redirigée côté agent : le fichier est écrit sur l'hôte
               # (avec --output, il resterait dans le conteneur Trivy, supprimé ensuite)
-              if ! trivy image --format cyclonedx --quiet "$image" > "$sbom_file" \
+              if ! trivy image --timeout 10m --format cyclonedx --quiet "$image" > "$sbom_file" \
                  || [ ! -s "$sbom_file" ]; then
                 echo "##vso[task.logissue type=warning]SBOM absent pour $name"
                 ISSUES=$((ISSUES + 1))
@@ -736,6 +736,7 @@ stages:
               echo "==> Scan de sécurité : $name"
 
               if ! trivy image \
+                  --timeout 10m \
                   --scanners vuln \
                   --severity HIGH,CRITICAL \
                   --ignore-unfixed \
