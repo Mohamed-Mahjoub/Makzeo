@@ -57,6 +57,43 @@ images:
     newTag: latest
 
 patches:
+  # Laboratoire : 2 vCPU par worker. Spring Boot peut mettre plus de 3 minutes à démarrer quand
+  # plusieurs services démarrent ensemble ; la sonde de démarrage laisse 6 minutes (72 x 5 s).
+  # Mise à jour : l'ancien pod s'arrête avant le lancement du nouveau (pas de pic CPU/mémoire).
+  - target:
+      kind: Deployment
+      name: "(auth|product|supplier|stock|reporting|procurement)-service"
+    patch: |-
+      - op: replace
+        path: /spec/template/spec/containers/0/startupProbe/failureThreshold
+        value: 72
+      - op: add
+        path: /spec/template/spec/containers/0/startupProbe/timeoutSeconds
+        value: 5
+      - op: add
+        path: /spec/strategy
+        value:
+          type: RollingUpdate
+          rollingUpdate:
+            maxSurge: 0
+            maxUnavailable: 1
+  # Autoscaling : 2 réplicas au plus, et une montée en charge seulement si le CPU reste élevé
+  # 5 minutes (le pic de démarrage d'une JVM ne déclenche plus de nouvelles copies).
+  - target:
+      kind: HorizontalPodAutoscaler
+    patch: |-
+      - op: replace
+        path: /spec/maxReplicas
+        value: 2
+      - op: add
+        path: /spec/behavior
+        value:
+          scaleUp:
+            stabilizationWindowSeconds: 300
+            policies:
+              - type: Pods
+                value: 1
+                periodSeconds: 120
   # Laboratoire sur un PC de 16 Go (workers de 3 Go) : réservations mémoire réduites pour les
   # microservices Java. Le tas reste à 75 % de la limite (MaxRAMPercentage), soit environ 480 Mo.
   - target:
