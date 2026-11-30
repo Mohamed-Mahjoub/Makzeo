@@ -1132,9 +1132,9 @@ stages:
 
             echo "==> Vérification des permissions Prometheus"
 
-            kubectl auth can-i get services/proxy -n monitoring
+            kubectl auth can-i get services/kps-prometheus:9090 --subresource=proxy -n monitoring
 
-            if [ "$(kubectl auth can-i get services/proxy -n monitoring)" != "yes" ]; then
+            if [ "$(kubectl auth can-i get services/kps-prometheus:9090 --subresource=proxy -n monitoring)" != "yes" ]; then
               echo "ERREUR : accès services/proxy refusé."
               exit 1
             fi
